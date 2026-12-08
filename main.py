@@ -1904,19 +1904,19 @@ async def show_date_step(message, ctx: dict):
 
     available_days = await asyncio.to_thread(_calc)
 
-    keyboard = []
-    row = []
-    for day_num in range(1, calendar.monthrange(year, month)[1] + 1):
-        day = date(year, month, day_num)
-        available = day_num in available_days
-        marker = "🟢" if available else "🔴"
-        label = f"{day_num} {WEEKDAYS_SHORT[day.weekday()]} {marker}"
-        callback_data = f"date_{day.strftime(DATE_FORMAT)}" if available else "noop"
-        row.append(InlineKeyboardButton(label, callback_data=callback_data))
-        if len(row) == 3:
-            keyboard.append(row)
-            row = []
-    if row:
+    keyboard = [[
+        InlineKeyboardButton(day, callback_data="noop")
+        for day in WEEKDAYS_SHORT
+    ]]
+    for week in calendar.Calendar(firstweekday=0).monthdayscalendar(year, month):
+        row = []
+        for day_num in week:
+            if not day_num or day_num not in available_days:
+                row.append(InlineKeyboardButton(" ", callback_data="noop"))
+                continue
+            label = str(day_num)
+            callback_data = f"date_{date(year, month, day_num).strftime(DATE_FORMAT)}"
+            row.append(InlineKeyboardButton(label, callback_data=callback_data))
         keyboard.append(row)
 
     keyboard.insert(0, [InlineKeyboardButton("⚡ Ближайшее время", callback_data="nearest_times")])
@@ -1930,6 +1930,8 @@ async def show_date_step(message, ctx: dict):
     text = f"📅 Выберите дату:\n{_fmt_month_title(year, month)}"
     if not available_days:
         text += "\n\nСвободных дней не найдено. Попробуйте позже или выберите другого мастера."
+    else:
+        text += "\nПоказаны только даты со свободным временем."
 
     await safe_edit_text(message, text, InlineKeyboardMarkup(keyboard))
 
@@ -2915,22 +2917,19 @@ async def client_resched_show_date(message, context: ContextTypes.DEFAULT_TYPE):
 
     available_days = await asyncio.to_thread(_calc)
 
-    kb = []
-    row = []
-    for day_num in range(1, calendar.monthrange(year, month)[1] + 1):
-        day = date(year, month, day_num)
-        available = day_num in available_days
-        marker = "🟢" if available else "🔴"
-        label = f"{day_num} {WEEKDAYS_SHORT[day.weekday()]} {marker}"
-        callback_data = (
-            f"client_resched_date_{day.strftime(DATE_FORMAT)}"
-            if available else "noop"
-        )
-        row.append(InlineKeyboardButton(label, callback_data=callback_data))
-        if len(row) == 3:
-            kb.append(row)
-            row = []
-    if row:
+    kb = [[
+        InlineKeyboardButton(day, callback_data="noop")
+        for day in WEEKDAYS_SHORT
+    ]]
+    for week in calendar.Calendar(firstweekday=0).monthdayscalendar(year, month):
+        row = []
+        for day_num in week:
+            if not day_num or day_num not in available_days:
+                row.append(InlineKeyboardButton(" ", callback_data="noop"))
+                continue
+            label = str(day_num)
+            callback_data = f"client_resched_date_{date(year, month, day_num).strftime(DATE_FORMAT)}"
+            row.append(InlineKeyboardButton(label, callback_data=callback_data))
         kb.append(row)
 
     kb.append([
@@ -2942,6 +2941,8 @@ async def client_resched_show_date(message, context: ContextTypes.DEFAULT_TYPE):
     text = f"Выберите новую дату:\n{_fmt_month_title(year, month)}"
     if not available_days:
         text += "\n\nСвободных дней в этом месяце не найдено."
+    else:
+        text += "\nПоказаны только даты со свободным временем."
 
     await safe_edit_text(message, text, InlineKeyboardMarkup(kb))
 
