@@ -6,3 +6,5 @@ __pycache__/
 *.pyc
 .git/
 .venv/
+PANEL/
+.vscode/

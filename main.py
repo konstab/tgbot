@@ -683,7 +683,12 @@ async def _finalize_pending_booking(update: Update, context: ContextTypes.DEFAUL
     context.user_data.pop("pending_booking_step", None)
 
     await update.message.reply_text(
-        "Заявка отправлена мастеру. Ожидайте подтверждения.",
+        (
+            "Заявка отправлена мастеру.\n"
+            f"Услуга: {booking.get('service_name', '-')}\n"
+            f"Дата: {fmt_date(date_s)}.\n"
+            "Ожидайте подтверждения."
+        ),
         reply_markup=ReplyKeyboardRemove(),
     )
 
@@ -1878,18 +1883,44 @@ async def show_date_step(message, ctx: dict):
         await safe_edit_text(message, "Контекст утерян. Начните заново: /start")
         return
 
-    offset = int(ctx.get("day_offset", 0))
+    month_key = ctx.get("booking_month") or datetime.now().date().strftime("%Y-%m")
+    year, month = _parse_ym(month_key)
+    ctx["booking_month"] = month_key
+    today = datetime.now().date()
 
     def _calc():
         svc_ids = ctx.get("service_ids") or ctx.get("service_id")
-        return scan_available_days(master_id, offset, svc_ids, limit=DAYS_PER_PAGE)
+        available = set()
+        for day_num in range(1, calendar.monthrange(year, month)[1] + 1):
+            day = date(year, month, day_num)
+            if day < today:
+                continue
+            date_str = day.strftime(DATE_FORMAT)
+            if get_available_slots(master_id, date_str, svc_ids):
+                available.add(day_num)
+        return available
 
-    # ✅ тяжёлое — в поток
-    available_days, end_offset = await asyncio.to_thread(_calc)
+    available_days = await asyncio.to_thread(_calc)
 
-    ctx["day_end_offset"] = end_offset  # понадобится для ▶
+    cal = calendar.Calendar(firstweekday=0)
+    keyboard = [[
+        InlineKeyboardButton(day, callback_data="noop")
+        for day in WEEKDAYS_SHORT
+    ]]
+    for week in cal.monthdayscalendar(year, month):
+        row = []
+        for day_num in week:
+            if not day_num:
+                row.append(InlineKeyboardButton(" ", callback_data="noop"))
+                continue
+            label = f"{day_num} ✓" if day_num in available_days else str(day_num)
+            callback_data = (
+                f"date_{date(year, month, day_num).strftime(DATE_FORMAT)}"
+                if day_num in available_days else "noop"
+            )
+            row.append(InlineKeyboardButton(label, callback_data=callback_data))
+        keyboard.append(row)
 
-    keyboard = [[InlineKeyboardButton(fmt_date(d), callback_data=f"date_{d}")] for d in available_days]
     keyboard.insert(0, [InlineKeyboardButton("⚡ Ближайшее время", callback_data="nearest_times")])
 
     keyboard.append([
@@ -1898,7 +1929,7 @@ async def show_date_step(message, ctx: dict):
     ])
     keyboard.append([InlineKeyboardButton("⬅ Назад", callback_data="back")])
 
-    text = "📅 Выберите дату:"
+    text = f"📅 Выберите дату:\n{_fmt_month_title(year, month)}"
     if not available_days:
         text += "\n\nСвободных дней не найдено. Попробуйте позже или выберите другого мастера."
 
@@ -1912,20 +1943,9 @@ async def next_days(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not ctx:
         return
 
-    # история для кнопки "◀"
-    hist = ctx.get("day_offset_hist")
-    if not isinstance(hist, list):
-        hist = []
-        ctx["day_offset_hist"] = hist
-
-    hist.append(ctx.get("day_offset", 0))
-
-    # прыгаем на следующий день после последнего проверенного
-    end_offset = ctx.get("day_end_offset")
-    if end_offset is None:
-        end_offset = ctx.get("day_offset", 0)
-
-    ctx["day_offset"] = int(end_offset) + 1
+    year, month = _parse_ym(ctx.get("booking_month") or datetime.now().date().strftime("%Y-%m"))
+    first = date(year, month, 1)
+    ctx["booking_month"] = (first.replace(day=28) + timedelta(days=4)).replace(day=1).strftime("%Y-%m")
     await show_date_step(q.message, ctx)
 
 
@@ -1936,11 +1956,13 @@ async def prev_days(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not ctx:
         return
 
-    hist = ctx.get("day_offset_hist")
-    if not isinstance(hist, list) or not hist:
-        ctx["day_offset"] = 0
-    else:
-        ctx["day_offset"] = hist.pop()
+    year, month = _parse_ym(ctx.get("booking_month") or datetime.now().date().strftime("%Y-%m"))
+    first = date(year, month, 1)
+    prev_month = (first - timedelta(days=1)).replace(day=1)
+    current_month = datetime.now().date().replace(day=1)
+    if prev_month < current_month:
+        return
+    ctx["booking_month"] = prev_month.strftime("%Y-%m")
 
     await show_date_step(q.message, ctx)
 
@@ -1954,19 +1976,23 @@ async def choose_date(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     ctx = user_context[user_id]
-    ctx["date"] = q.data.split("_", 1)[1]
-    ctx["state"] = States.TIME
+    selected_date = q.data.split("_", 1)[1]
 
     svc_ids = ctx.get("service_ids") or ctx["service_id"]
-    slots = await asyncio.to_thread(get_available_slots, ctx["master_id"], ctx["date"], svc_ids)
-    # choose_date
-    ctx["slots_cache"] = {"date": ctx["date"], "slots": slots}
-
+    slots = await asyncio.to_thread(get_available_slots, ctx["master_id"], selected_date, svc_ids)
     if not slots:
         await safe_edit_text(q.message, "На этот день нет свободного времени. Выберите другую дату.")
         return
 
-    keyboard = [[InlineKeyboardButton(t, callback_data=f"time_{t}")] for t in slots]
+    ctx["date"] = selected_date
+    ctx["state"] = States.TIME
+    # choose_date
+    ctx["slots_cache"] = {"date": ctx["date"], "slots": slots}
+
+    keyboard = [
+        [InlineKeyboardButton(t, callback_data=f"time_{t}") for t in slots[i:i + 4]]
+        for i in range(0, len(slots), 4)
+    ]
     keyboard.append([InlineKeyboardButton("⬅ Назад", callback_data="back")])
     await safe_edit_text(q.message, f"Дата: {fmt_date(ctx['date'])}\nВыберите время:", InlineKeyboardMarkup(keyboard))
 
@@ -2106,7 +2132,15 @@ async def choose_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=InlineKeyboardMarkup(keyboard),
     )
 
-    await safe_edit_text(q.message, "Заявка отправлена мастеру. Ожидайте подтверждения.")
+    await safe_edit_text(
+        q.message,
+        (
+            "Заявка отправлена мастеру.\n"
+            f"Услуга: {booking['service_name']}\n"
+            f"Дата: {fmt_date(date)}.\n"
+            "Ожидайте подтверждения."
+        ),
+    )
     clear_user_context(user_id)
 
 def _iter_future_days(max_days: int = 120):
@@ -2145,8 +2179,11 @@ async def nearest_times(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     keyboard = [
-        [InlineKeyboardButton(f"{fmt_date(d)} {t}", callback_data=f"nearest_pick_{d}_{t}")]
-        for d, t in nearest
+        [
+            InlineKeyboardButton(f"{fmt_date(d)} {t}", callback_data=f"nearest_pick_{d}_{t}")
+            for d, t in nearest[i:i + 4]
+        ]
+        for i in range(0, len(nearest), 4)
     ]
     keyboard.append([InlineKeyboardButton("⬅ Назад", callback_data="nearest_back")])
 
@@ -2247,7 +2284,15 @@ async def nearest_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=InlineKeyboardMarkup(keyboard),
     )
 
-    await safe_edit_text(q.message, "Заявка отправлена мастеру. Ожидайте подтверждения.")
+    await safe_edit_text(
+        q.message,
+        (
+            "Заявка отправлена мастеру.\n"
+            f"Услуга: {booking['service_name']}\n"
+            f"Дата: {fmt_date(date)}.\n"
+            "Ожидайте подтверждения."
+        ),
+    )
     clear_user_context(user_id)
 
 async def my_booking(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2840,38 +2885,61 @@ async def client_resched_show_date(message, context: ContextTypes.DEFAULT_TYPE):
         await safe_edit_text(message, "Запись не найдена.")
         return
 
-    offset = int(st.get("offset", 0))
     booking_id = int(st["booking_id"])
+    month_key = st.get("month") or datetime.now().date().strftime("%Y-%m")
+    year, month = _parse_ym(month_key)
+    st["month"] = month_key
+    today = datetime.now().date()
 
     def _calc():
         svc_ids = booking.get("service_ids") or booking["service_id"]
-        return scan_available_days(
-            booking["master_id"],
-            offset,
-            svc_ids,
-            limit=DAYS_PER_PAGE,
-            ignore_booking_id=booking_id,   # ✅ ключевое
-        )
+        available = set()
+        for day_num in range(1, calendar.monthrange(year, month)[1] + 1):
+            day = date(year, month, day_num)
+            if day < today:
+                continue
+            date_str = day.strftime(DATE_FORMAT)
+            if get_available_slots(
+                booking["master_id"],
+                date_str,
+                svc_ids,
+                ignore_booking_id=booking_id,
+            ):
+                available.add(day_num)
+        return available
 
-    available_days, end_offset = await asyncio.to_thread(_calc)
-    st["end_offset"] = end_offset
+    available_days = await asyncio.to_thread(_calc)
 
-    kb = [[InlineKeyboardButton(fmt_date(d), callback_data=f"client_resched_date_{d}")] for d in available_days]
+    cal = calendar.Calendar(firstweekday=0)
+    kb = [[
+        InlineKeyboardButton(day, callback_data="noop")
+        for day in WEEKDAYS_SHORT
+    ]]
+    for week in cal.monthdayscalendar(year, month):
+        row = []
+        for day_num in week:
+            if not day_num:
+                row.append(InlineKeyboardButton(" ", callback_data="noop"))
+                continue
+            label = f"{day_num} ✓" if day_num in available_days else str(day_num)
+            callback_data = (
+                f"client_resched_date_{date(year, month, day_num).strftime(DATE_FORMAT)}"
+                if day_num in available_days else "noop"
+            )
+            row.append(InlineKeyboardButton(label, callback_data=callback_data))
+        kb.append(row)
+
     kb.append([
         InlineKeyboardButton("◀", callback_data="client_resched_prev"),
         InlineKeyboardButton("▶", callback_data="client_resched_next"),
     ])
     kb.append([InlineKeyboardButton("⬅ Назад", callback_data=f"client_cancel_{st['booking_id']}")])
 
+    text = f"Выберите новую дату:\n{_fmt_month_title(year, month)}"
     if not available_days:
-        await safe_edit_text(
-            message,
-            "Свободных дней не найдено. Попробуйте позже или выберите отмену записи.",
-            InlineKeyboardMarkup(kb),
-        )
-        return
+        text += "\n\nСвободных дней в этом месяце не найдено."
 
-    await safe_edit_text(message, "Выберите новую дату:", InlineKeyboardMarkup(kb))
+    await safe_edit_text(message, text, InlineKeyboardMarkup(kb))
 
 async def client_resched_next_days(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -2883,18 +2951,9 @@ async def client_resched_next_days(update: Update, context: ContextTypes.DEFAULT
     if not st:
         return
 
-    hist = st.get("offset_hist")
-    if not isinstance(hist, list):
-        hist = []
-        st["offset_hist"] = hist
-
-    hist.append(int(st.get("offset", 0)))
-
-    end_offset = st.get("end_offset")
-    if end_offset is None:
-        end_offset = int(st.get("offset", 0))
-
-    st["offset"] = int(end_offset) + 1
+    year, month = _parse_ym(st.get("month") or datetime.now().date().strftime("%Y-%m"))
+    first = date(year, month, 1)
+    st["month"] = (first.replace(day=28) + timedelta(days=4)).replace(day=1).strftime("%Y-%m")
     await client_resched_show_date(q.message, context)
 
 
@@ -2908,11 +2967,17 @@ async def client_resched_prev_days(update: Update, context: ContextTypes.DEFAULT
     if not st:
         return
 
-    hist = st.get("offset_hist")
-    if isinstance(hist, list) and hist:
-        st["offset"] = hist.pop()
-    else:
-        st["offset"] = 0
+    if st.pop("date", None):
+        await client_resched_show_date(q.message, context)
+        return
+
+    year, month = _parse_ym(st.get("month") or datetime.now().date().strftime("%Y-%m"))
+    first = date(year, month, 1)
+    prev_month = (first - timedelta(days=1)).replace(day=1)
+    current_month = datetime.now().date().replace(day=1)
+    if prev_month < current_month:
+        return
+    st["month"] = prev_month.strftime("%Y-%m")
 
     await client_resched_show_date(q.message, context)
 
@@ -2949,7 +3014,10 @@ async def client_resched_choose_date(update: Update, context: ContextTypes.DEFAU
         await safe_edit_text(q.message, "На этот день нет свободного времени. Выберите другую дату.")
         return
 
-    kb = [[InlineKeyboardButton(t, callback_data=f"client_resched_time_{t}")] for t in slots]
+    kb = [
+        [InlineKeyboardButton(t, callback_data=f"client_resched_time_{t}") for t in slots[i:i + 4]]
+        for i in range(0, len(slots), 4)
+    ]
     kb.append([InlineKeyboardButton("⬅ Назад", callback_data="client_resched_prev")])
 
     await safe_edit_text(q.message, f"Дата: {fmt_date(date)}\nВыберите новое время:", InlineKeyboardMarkup(kb))
