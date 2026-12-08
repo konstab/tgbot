@@ -1911,8 +1911,11 @@ async def show_date_step(message, ctx: dict):
     for week in calendar.Calendar(firstweekday=0).monthdayscalendar(year, month):
         row = []
         for day_num in week:
-            if not day_num or day_num not in available_days:
+            if not day_num:
                 row.append(InlineKeyboardButton(" ", callback_data="noop"))
+                continue
+            if day_num not in available_days:
+                row.append(InlineKeyboardButton("🔴", callback_data="noop"))
                 continue
             label = str(day_num)
             callback_data = f"date_{date(year, month, day_num).strftime(DATE_FORMAT)}"
@@ -1931,7 +1934,7 @@ async def show_date_step(message, ctx: dict):
     if not available_days:
         text += "\n\nСвободных дней не найдено. Попробуйте позже или выберите другого мастера."
     else:
-        text += "\nПоказаны только даты со свободным временем."
+        text += "\n🔴 — нет свободного времени; даты без отметки доступны."
 
     await safe_edit_text(message, text, InlineKeyboardMarkup(keyboard))
 
@@ -2924,8 +2927,11 @@ async def client_resched_show_date(message, context: ContextTypes.DEFAULT_TYPE):
     for week in calendar.Calendar(firstweekday=0).monthdayscalendar(year, month):
         row = []
         for day_num in week:
-            if not day_num or day_num not in available_days:
+            if not day_num:
                 row.append(InlineKeyboardButton(" ", callback_data="noop"))
+                continue
+            if day_num not in available_days:
+                row.append(InlineKeyboardButton("🔴", callback_data="noop"))
                 continue
             label = str(day_num)
             callback_data = f"client_resched_date_{date(year, month, day_num).strftime(DATE_FORMAT)}"
@@ -2942,7 +2948,7 @@ async def client_resched_show_date(message, context: ContextTypes.DEFAULT_TYPE):
     if not available_days:
         text += "\n\nСвободных дней в этом месяце не найдено."
     else:
-        text += "\nПоказаны только даты со свободным временем."
+        text += "\n🔴 — нет свободного времени; даты без отметки доступны."
 
     await safe_edit_text(message, text, InlineKeyboardMarkup(kb))
 
