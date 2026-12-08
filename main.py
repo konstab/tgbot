@@ -895,7 +895,7 @@ async def send_master_tomorrow_digest(context: ContextTypes.DEFAULT_TYPE):
 
         lines = []
         for b in items:
-            st = "✅ подтвердил" if b.get("client_confirmed") is True else "⏳ ответа нет"
+            st = reminder_status_text(b)
             lines.append(
                 (
                     f"⏰ {b.get('time')} — {b.get('service_name')}\n"
@@ -929,7 +929,7 @@ async def send_master_tomorrow_digest_for_master(context: ContextTypes.DEFAULT_T
 
     lines = []
     for b in items:
-        st = "✅ подтвердил" if b.get("client_confirmed") is True else "⏳ ответа нет"
+        st = reminder_status_text(b)
         lines.append(
             (
                 f"⏰ {b.get('time')} — {b.get('service_name')}\n"
@@ -994,7 +994,7 @@ async def send_reminder(context: ContextTypes.DEFAULT_TYPE):
     # Клиентские авто/повторные напоминания не шлём, если клиент уже отреагировал.
     # Но manual (по кнопке мастера) разрешаем всегда.
     if target == "client" and kind != "manual":
-        if booking.get("client_confirmed") is True or booking.get("client_reminder_responded") is True:
+        if booking.get("client_confirmed") is True or booking.get("client_reminder_seen") is True:
             return
 
     reply_markup = None
@@ -1020,7 +1020,7 @@ async def send_reminder(context: ContextTypes.DEFAULT_TYPE):
         reply_markup = InlineKeyboardMarkup([
             [
                 InlineKeyboardButton("✅ Я приду", callback_data=f"remind_yes_{booking_id}"),
-                InlineKeyboardButton("❌ Отменить / Перенести", callback_data=f"client_cancel_{booking_id}"),
+                InlineKeyboardButton("❌ Отменить / Перенести", callback_data=f"client_cancel_{booking_id}_reminder"),
             ]
         ])
     else:
@@ -1065,7 +1065,7 @@ async def send_reminder(context: ContextTypes.DEFAULT_TYPE):
                     chat_id=booking["master_id"],
                     text=(
                         "📨 Напоминание отправлено клиенту.\n"
-                        "Статус: ⏳ ответа пока нет.\n\n"
+                        f"Статус на момент отправки: {reminder_status_text(booking)}.\n\n"
                         f"🆔 Запись: #{booking_id}\n"
                         f"👤 Клиент: {format_client(booking)}\n"
                         f"📅 {fmt_date(booking.get('date'))} {booking.get('time')}\n"
@@ -1073,7 +1073,7 @@ async def send_reminder(context: ContextTypes.DEFAULT_TYPE):
                     ),
                 )
             except Exception:
-                pass
+                logger.exception("Failed to notify master about reminder (booking_id=%s)", booking_id)
 
     return True
 
@@ -1134,8 +1134,10 @@ async def _notify_master_reminder_problem(context, booking: dict, headline: str)
                 f"💅 {booking.get('service_name')}"
             ),
         )
+        return True
     except Exception:
-        pass
+        logger.exception("Failed to notify master about reminder (booking_id=%s)", booking.get("id"))
+        return False
 
 async def send_no_reply_alert(context: ContextTypes.DEFAULT_TYPE):
     """Незадолго до сеанса: клиент так и не подтвердил — предупреждаем мастера."""
@@ -1143,7 +1145,7 @@ async def send_no_reply_alert(context: ContextTypes.DEFAULT_TYPE):
     booking = get_booking(data.get("booking_id"))
     if not booking or booking.get("status") != "CONFIRMED":
         return
-    if booking.get("client_confirmed") is True or booking.get("client_reminder_responded") is True:
+    if booking.get("client_confirmed") is True or booking.get("client_reminder_seen") is True:
         return
     if booking.get("no_reply_alert_sent") is True:
         return
@@ -1152,17 +1154,23 @@ async def send_no_reply_alert(context: ContextTypes.DEFAULT_TYPE):
         reason = "Напоминание не было доставлено, клиент не подтвердил запись."
     else:
         reason = "Клиент не подтвердил запись («Я приду»)."
-    await _notify_master_reminder_problem(context, booking, f"⚠️ {reason}\nРекомендуем связаться с клиентом.")
-
-    booking["no_reply_alert_sent"] = True
-    await save_bookings_locked()
+    if await _notify_master_reminder_problem(context, booking, f"⚠️ {reason}\nРекомендуем связаться с клиентом."):
+        booking["no_reply_alert_sent"] = True
+        await save_bookings_locked()
 
 def reminder_status_text(b: dict) -> str:
     """Статус напоминания/подтверждения для мастера."""
     if b.get("client_confirmed") is True:
-        return "✅ клиент подтвердил"
-    if b.get("client_reminder_responded") is True:
-        return "↩️ клиент отреагировал"
+        return "✅ клиент подтвердил: «Я приду»"
+    if b.get("client_reminder_seen") is True:
+        response = b.get("client_reminder_response")
+        if response == "cancel":
+            return "↩️ клиент начал отмену записи"
+        if response == "resched":
+            return "↩️ клиент начал перенос записи"
+        if response == "service":
+            return "↩️ клиент начал изменение услуги"
+        return "↩️ клиент нажал «Отменить / Перенести», действие ещё не выбрано"
     if b.get("client_reminder_failed") is True:
         return "❌ напоминание не доставлено — свяжитесь с клиентом"
     last = b.get("client_reminder_last_sent_at")
@@ -1171,7 +1179,7 @@ def reminder_status_text(b: dict) -> str:
             when = datetime.fromisoformat(last).strftime("%d.%m %H:%M")
         except Exception:
             when = "—"
-        return f"📨 доставлено ({when}), ⏳ ответа нет"
+        return f"📨 отправлено ({when}), ⏳ ответа ещё нет"
     return "🕒 напоминание ещё не отправлялось"
 
 
@@ -1240,6 +1248,7 @@ async def remind_yes(update: Update, context: ContextTypes.DEFAULT_TYPE):
     booking["client_confirmed_at"] = now_iso
 
     booking["client_reminder_responded"] = True
+    booking["client_reminder_seen"] = True
     booking["client_reminder_response"] = "yes"
     booking["client_reminder_responded_at"] = now_iso
 
@@ -1253,7 +1262,7 @@ async def remind_yes(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await context.bot.send_message(
             chat_id=booking["master_id"],
             text=(
-                "✅ Клиент подтвердил запись (нажал «Я приду»)\n\n"
+                "✅ Клиент подтвердил напоминание: нажал «Я приду»\n\n"
                 f"👤 Клиент: {format_client(booking)}\n"
                 f"📅 {fmt_date(booking.get('date'))}\n"
                 f"⏰ {booking.get('time')}\n"
@@ -1262,7 +1271,11 @@ async def remind_yes(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ),
         )
     except Exception:
-        pass
+        logger.exception("Failed to notify master about reminder response (booking_id=%s)", booking_id)
+        await context.bot.send_message(
+            chat_id=booking["client_id"],
+            text="Не удалось уведомить мастера о вашем ответе. Пожалуйста, свяжитесь с ним.",
+        )
 
     # обновим сообщение клиенту и уберём кнопки
     base = (q.message.text or "").strip() if q.message else ""
@@ -1305,12 +1318,7 @@ async def master_send_reminder(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     # --- информируем мастера о статусе клиента ---
-    if booking.get("client_confirmed") is True:
-        status_text = "✅ Клиент уже подтвердил («Я приду»)."
-    elif booking.get("client_reminder_responded") is True:
-        status_text = "✅ Клиент уже отреагировал на напоминание (отмена/перенос)."
-    else:
-        status_text = "⏳ Клиент ещё не ответил на напоминание."
+    status_text = reminder_status_text(booking)
 
     # --- защита от частых повторов ---
     # используем поле, которое заполняется в send_reminder при target=client
@@ -1370,7 +1378,7 @@ def schedule_reminders_for_booking(job_queue: JobQueue, booking: dict):
         not booking.get("client_reminder_first_sent_at")
         and booking.get("client_reminder_failed") is not True
         and booking.get("client_confirmed") is not True
-        and booking.get("client_reminder_responded") is not True
+        and booking.get("client_reminder_seen") is not True
         and (booking_dt - now).total_seconds() >= SHORT_NOTICE_MIN_MINUTES * 60
     ):
         # запись сделана ближе, чем за основной срок — напоминаем сразу, а не пропускаем
@@ -2547,6 +2555,32 @@ async def client_cancel_menu(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not await client_booking_action_available(q, booking):
         return
 
+    message_text = q.message.text or ""
+    from_reminder = q.data.endswith("_reminder") or message_text.startswith((
+        "⏰ Напоминание о записи!",
+        "🔔 Повторное напоминание о записи!",
+        "📨 Напоминание от мастера!",
+    ))
+    if from_reminder:
+        booking["client_confirmed"] = False
+        booking.pop("client_confirmed_at", None)
+        booking["client_reminder_responded"] = True
+        booking["client_reminder_seen"] = True
+        booking["client_reminder_response"] = "menu"
+        booking["client_reminder_responded_at"] = datetime.now().isoformat(timespec="seconds")
+        await save_bookings_locked()
+        remove_client_reminder_jobs(context.job_queue, booking_id)
+        notified = await _notify_master_reminder_problem(
+            context, booking,
+            "↩️ Клиент подтвердил напоминание: нажал «Отменить / Перенести».\n"
+            "Действие ещё не выбрано.",
+        )
+        if not notified:
+            await context.bot.send_message(
+                chat_id=booking["client_id"],
+                text="Не удалось уведомить мастера о вашем ответе. Пожалуйста, свяжитесь с ним.",
+            )
+
     pending_cancel = context.user_data.get("client_cancel_pending")
     if isinstance(pending_cancel, dict) and pending_cancel.get("booking_id") == booking_id:
         context.user_data.pop("client_cancel_pending", None)
@@ -2584,6 +2618,24 @@ async def client_change_service_start(update: Update, context: ContextTypes.DEFA
 
     if not await client_booking_action_available(q, b):
         return
+
+    if b.get("client_reminder_seen") is True or b.get("client_confirmed") is True:
+        b["client_confirmed"] = False
+        b.pop("client_confirmed_at", None)
+        b["client_reminder_seen"] = True
+        b["client_reminder_responded"] = True
+        b["client_reminder_response"] = "service"
+        b["client_reminder_responded_at"] = datetime.now().isoformat(timespec="seconds")
+        await save_bookings_locked()
+        remove_client_reminder_jobs(context.job_queue, booking_id)
+        notified = await _notify_master_reminder_problem(
+            context, b, "💅 Клиент начал изменение услуги. Запрос ещё не отправлен.",
+        )
+        if not notified:
+            await context.bot.send_message(
+                chat_id=b["client_id"],
+                text="Не удалось уведомить мастера о вашем действии. Пожалуйста, свяжитесь с ним.",
+            )
 
     master_id = b["master_id"]
 
@@ -2822,14 +2874,26 @@ async def client_cancel_choose(update: Update, context: ContextTypes.DEFAULT_TYP
     if not await client_booking_action_available(q, booking):
         return
 
-    # Клиент начал отмену/перенос — считаем это ответом на напоминание
-    booking["client_reminder_responded"] = True
-    booking["client_reminder_response"] = "cancel" if action == "cancel" else "resched"
-    booking["client_reminder_responded_at"] = datetime.now().isoformat(timespec="seconds")
-    await save_bookings_locked()
-
-    # Снимаем будущие клиентские напоминания и повторы
-    remove_client_reminder_jobs(context.job_queue, booking_id)
+    if booking.get("client_reminder_seen") is True or booking.get("client_confirmed") is True:
+        booking["client_confirmed"] = False
+        booking.pop("client_confirmed_at", None)
+        booking["client_reminder_responded"] = True
+        booking["client_reminder_seen"] = True
+        booking["client_reminder_response"] = action
+        booking["client_reminder_responded_at"] = datetime.now().isoformat(timespec="seconds")
+        await save_bookings_locked()
+        remove_client_reminder_jobs(context.job_queue, booking_id)
+        headline = (
+            "❌ Клиент начал отмену записи. Запись ещё не отменена."
+            if action == "cancel"
+            else "🔁 Клиент начал перенос записи. Новое время ещё не выбрано."
+        )
+        notified = await _notify_master_reminder_problem(context, booking, headline)
+        if not notified:
+            await context.bot.send_message(
+                chat_id=booking["client_id"],
+                text="Не удалось уведомить мастера о вашем действии. Пожалуйста, свяжитесь с ним.",
+            )
 
     if action == "cancel":
         context.user_data["client_cancel_pending"] = {"booking_id": booking_id}
@@ -5209,6 +5273,7 @@ async def reschedule_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE)
     booking.pop("client_confirmed_at", None)
 
     booking["client_reminder_responded"] = False
+    booking.pop("client_reminder_seen", None)
     booking.pop("client_reminder_response", None)
     booking.pop("client_reminder_responded_at", None)
     booking.pop("client_reminder_first_sent_at", None)
@@ -7652,7 +7717,7 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, relay_messages))
 
     # client cancel/resched
-    app.add_handler(CallbackQueryHandler(client_cancel_menu, pattern=r"^client_cancel_\d+$", block=False))
+    app.add_handler(CallbackQueryHandler(client_cancel_menu, pattern=r"^client_cancel_\d+(?:_reminder)?$", block=False))
     app.add_handler(CallbackQueryHandler(client_cancel_choose, pattern=r"^client_cancel_choose_\d+_(resched|cancel)$", block=False))
     app.add_handler(CallbackQueryHandler(client_cancel_reason_pick, pattern=r"^client_cancel_reason_\d+_[a-z_]+$", block=False))
     app.add_handler(CallbackQueryHandler(client_resched_next_days, pattern=r"^client_resched_next$", block=False))
