@@ -1174,6 +1174,25 @@ def reminder_status_text(b: dict) -> str:
         return f"📨 доставлено ({when}), ⏳ ответа нет"
     return "🕒 напоминание ещё не отправлялось"
 
+
+async def client_booking_action_available(q, booking: dict, answer_query: bool = False) -> bool:
+    booking_dt = parse_booking_dt(booking)
+    if booking_dt is None:
+        logger.error("Invalid booking date or time (booking_id=%s)", booking.get("id"))
+        text = "Не удалось проверить дату и время записи. Обратитесь к мастеру."
+    elif booking_dt <= datetime.now():
+        text = "Актуальность записи истекла."
+    elif booking.get("status") not in ("PENDING", "CONFIRMED"):
+        text = "Эта запись уже не актуальна."
+    else:
+        return True
+
+    if answer_query:
+        await q.answer()
+    await safe_edit_text(q.message, text)
+    return False
+
+
 async def remind_yes(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not q:
@@ -1199,6 +1218,9 @@ async def remind_yes(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # защита: нажимать может только клиент этой записи
     if q.from_user.id != booking.get("client_id"):
         await q.answer("Нет доступа", show_alert=True)
+        return
+
+    if not await client_booking_action_available(q, booking, answer_query=True):
         return
 
     # если уже подтверждал — покажем сообщение и на всякий случай уберём кнопки
@@ -2522,8 +2544,7 @@ async def client_cancel_menu(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if booking.get("client_id") != user_id:
         await q.answer("Нет доступа", show_alert=True)
         return
-    if booking.get("status") not in ("PENDING", "CONFIRMED"):
-        await safe_edit_text(q.message, "Эту запись уже нельзя изменить.")
+    if not await client_booking_action_available(q, booking):
         return
 
     pending_cancel = context.user_data.get("client_cancel_pending")
@@ -2559,6 +2580,9 @@ async def client_change_service_start(update: Update, context: ContextTypes.DEFA
     b = get_booking(booking_id)
     if not b or b.get("client_id") != q.from_user.id or b.get("status") not in ("PENDING", "CONFIRMED"):
         await safe_edit_text(q.message, "Эту запись нельзя изменить.")
+        return
+
+    if not await client_booking_action_available(q, b):
         return
 
     master_id = b["master_id"]
@@ -2671,6 +2695,9 @@ async def client_chsvc_apply(update: Update, context: ContextTypes.DEFAULT_TYPE)
     old = get_booking(booking_id)
     if not old or old.get("client_id") != q.from_user.id or old.get("status") not in ("PENDING", "CONFIRMED"):
         await safe_edit_text(q.message, "Эту запись нельзя изменить.")
+        return
+
+    if not await client_booking_action_available(q, old):
         return
 
     master_id = st["master_id"]
@@ -2792,6 +2819,8 @@ async def client_cancel_choose(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     await q.answer()
+    if not await client_booking_action_available(q, booking):
+        return
 
     # Клиент начал отмену/перенос — считаем это ответом на напоминание
     booking["client_reminder_responded"] = True
@@ -2855,6 +2884,9 @@ async def client_cancel_reason_pick(update: Update, context: ContextTypes.DEFAUL
         await q.answer("Нет доступа", show_alert=True)
         return
 
+    if not await client_booking_action_available(q, booking):
+        return
+
     if reason_code == "other":
         await finalize_client_cancel(q.message, context, booking_id, "Другое (без уточнения)")
         return
@@ -2894,6 +2926,23 @@ async def finalize_client_cancel(
             await safe_edit_text(msg_or_message, "Эта запись уже обработана.")
         else:
             await msg_or_message.reply_text("Эта запись уже обработана.")
+        return
+
+    booking_dt = parse_booking_dt(booking)
+    if booking_dt is None:
+        logger.error("Invalid booking date or time (booking_id=%s)", booking_id)
+        text = "Не удалось проверить дату и время записи. Обратитесь к мастеру."
+    elif booking_dt <= datetime.now():
+        text = "Актуальность записи истекла."
+    else:
+        text = None
+    if text:
+        if msg_or_message is None:
+            await context.bot.send_message(chat_id=booking["client_id"], text=text)
+        elif hasattr(msg_or_message, "edit_text"):
+            await safe_edit_text(msg_or_message, text)
+        else:
+            await msg_or_message.reply_text(text)
         return
 
     cancel_cleanup_for_booking(booking_id, context)
@@ -3192,6 +3241,9 @@ async def client_resched_choose_time(update: Update, context: ContextTypes.DEFAU
     # ✅ защита: переносить может только клиент этой записи
     if q.from_user.id != old.get("client_id"):
         await q.answer("Нет доступа", show_alert=True)
+        return
+
+    if not await client_booking_action_available(q, old):
         return
 
     svc_ids = old.get("service_ids") or old.get("service_id")
