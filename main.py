@@ -686,10 +686,12 @@ async def _finalize_pending_booking(update: Update, context: ContextTypes.DEFAUL
         (
             "Заявка отправлена мастеру.\n"
             f"Услуга: {booking.get('service_name', '-')}\n"
-            f"Дата: {fmt_date(date_s)}.\n"
+            f"Дата и время: {fmt_date(date_s)} {time_s}\n"
             "Ожидайте подтверждения."
         ),
-        reply_markup=ReplyKeyboardRemove(),
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("❌ Отменить", callback_data=f"client_cancel_choose_{booking['id']}_cancel")
+        ]]),
     )
 
 
@@ -1913,7 +1915,7 @@ async def show_date_step(message, ctx: dict):
             if not day_num:
                 row.append(InlineKeyboardButton(" ", callback_data="noop"))
                 continue
-            label = f"{day_num} ✓" if day_num in available_days else str(day_num)
+            label = f"{day_num} 🟢" if day_num in available_days else f"{day_num} 🔴"
             callback_data = (
                 f"date_{date(year, month, day_num).strftime(DATE_FORMAT)}"
                 if day_num in available_days else "noop"
@@ -2137,9 +2139,12 @@ async def choose_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
         (
             "Заявка отправлена мастеру.\n"
             f"Услуга: {booking['service_name']}\n"
-            f"Дата: {fmt_date(date)}.\n"
+            f"Дата и время: {fmt_date(date)} {selected_time}\n"
             "Ожидайте подтверждения."
         ),
+        InlineKeyboardMarkup([[
+            InlineKeyboardButton("❌ Отменить", callback_data=f"client_cancel_choose_{booking['id']}_cancel")
+        ]]),
     )
     clear_user_context(user_id)
 
@@ -2180,7 +2185,10 @@ async def nearest_times(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     keyboard = [
         [
-            InlineKeyboardButton(f"{fmt_date(d)} {t}", callback_data=f"nearest_pick_{d}_{t}")
+            InlineKeyboardButton(
+                f"{datetime.strptime(d, DATE_FORMAT).strftime('%d.%m')} {t}",
+                callback_data=f"nearest_pick_{d}_{t}",
+            )
             for d, t in nearest[i:i + 4]
         ]
         for i in range(0, len(nearest), 4)
@@ -2289,9 +2297,12 @@ async def nearest_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
         (
             "Заявка отправлена мастеру.\n"
             f"Услуга: {booking['service_name']}\n"
-            f"Дата: {fmt_date(date)}.\n"
+            f"Дата и время: {fmt_date(date)} {selected_time}\n"
             "Ожидайте подтверждения."
         ),
+        InlineKeyboardMarkup([[
+            InlineKeyboardButton("❌ Отменить", callback_data=f"client_cancel_choose_{booking['id']}_cancel")
+        ]]),
     )
     clear_user_context(user_id)
 
@@ -2921,7 +2932,7 @@ async def client_resched_show_date(message, context: ContextTypes.DEFAULT_TYPE):
             if not day_num:
                 row.append(InlineKeyboardButton(" ", callback_data="noop"))
                 continue
-            label = f"{day_num} ✓" if day_num in available_days else str(day_num)
+            label = f"{day_num} 🟢" if day_num in available_days else f"{day_num} 🔴"
             callback_data = (
                 f"client_resched_date_{date(year, month, day_num).strftime(DATE_FORMAT)}"
                 if day_num in available_days else "noop"
