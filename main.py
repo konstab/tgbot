@@ -1904,23 +1904,19 @@ async def show_date_step(message, ctx: dict):
 
     available_days = await asyncio.to_thread(_calc)
 
-    cal = calendar.Calendar(firstweekday=0)
-    keyboard = [[
-        InlineKeyboardButton(day, callback_data="noop")
-        for day in WEEKDAYS_SHORT
-    ]]
-    for week in cal.monthdayscalendar(year, month):
-        row = []
-        for day_num in week:
-            if not day_num:
-                row.append(InlineKeyboardButton(" ", callback_data="noop"))
-                continue
-            label = f"{day_num} 🟢" if day_num in available_days else f"{day_num} 🔴"
-            callback_data = (
-                f"date_{date(year, month, day_num).strftime(DATE_FORMAT)}"
-                if day_num in available_days else "noop"
-            )
-            row.append(InlineKeyboardButton(label, callback_data=callback_data))
+    keyboard = []
+    row = []
+    for day_num in range(1, calendar.monthrange(year, month)[1] + 1):
+        day = date(year, month, day_num)
+        available = day_num in available_days
+        marker = "🟢" if available else "🔴"
+        label = f"{day_num} {WEEKDAYS_SHORT[day.weekday()]} {marker}"
+        callback_data = f"date_{day.strftime(DATE_FORMAT)}" if available else "noop"
+        row.append(InlineKeyboardButton(label, callback_data=callback_data))
+        if len(row) == 3:
+            keyboard.append(row)
+            row = []
+    if row:
         keyboard.append(row)
 
     keyboard.insert(0, [InlineKeyboardButton("⚡ Ближайшее время", callback_data="nearest_times")])
@@ -2183,16 +2179,14 @@ async def nearest_times(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_edit_text(q.message, "Ближайших свободных слотов не найдено. Попробуйте пролистать даты ▶.", InlineKeyboardMarkup(kb))
         return
 
-    keyboard = [
-        [
-            InlineKeyboardButton(
-                f"{datetime.strptime(d, DATE_FORMAT).strftime('%d.%m')} {t}",
-                callback_data=f"nearest_pick_{d}_{t}",
-            )
-            for d, t in nearest[i:i + 4]
-        ]
-        for i in range(0, len(nearest), 4)
-    ]
+    keyboard = []
+    for i in range(0, len(nearest), 2):
+        row = []
+        for d, t in nearest[i:i + 2]:
+            day = datetime.strptime(d, DATE_FORMAT).date()
+            label = f"{day:%d.%m} ({WEEKDAYS_SHORT[day.weekday()]}) {t}"
+            row.append(InlineKeyboardButton(label, callback_data=f"nearest_pick_{d}_{t}"))
+        keyboard.append(row)
     keyboard.append([InlineKeyboardButton("⬅ Назад", callback_data="nearest_back")])
 
     await safe_edit_text(q.message, "⚡ Ближайшее время (до 10 вариантов):\nВыберите подходящий слот:", InlineKeyboardMarkup(keyboard))
@@ -2921,23 +2915,22 @@ async def client_resched_show_date(message, context: ContextTypes.DEFAULT_TYPE):
 
     available_days = await asyncio.to_thread(_calc)
 
-    cal = calendar.Calendar(firstweekday=0)
-    kb = [[
-        InlineKeyboardButton(day, callback_data="noop")
-        for day in WEEKDAYS_SHORT
-    ]]
-    for week in cal.monthdayscalendar(year, month):
-        row = []
-        for day_num in week:
-            if not day_num:
-                row.append(InlineKeyboardButton(" ", callback_data="noop"))
-                continue
-            label = f"{day_num} 🟢" if day_num in available_days else f"{day_num} 🔴"
-            callback_data = (
-                f"client_resched_date_{date(year, month, day_num).strftime(DATE_FORMAT)}"
-                if day_num in available_days else "noop"
-            )
-            row.append(InlineKeyboardButton(label, callback_data=callback_data))
+    kb = []
+    row = []
+    for day_num in range(1, calendar.monthrange(year, month)[1] + 1):
+        day = date(year, month, day_num)
+        available = day_num in available_days
+        marker = "🟢" if available else "🔴"
+        label = f"{day_num} {WEEKDAYS_SHORT[day.weekday()]} {marker}"
+        callback_data = (
+            f"client_resched_date_{day.strftime(DATE_FORMAT)}"
+            if available else "noop"
+        )
+        row.append(InlineKeyboardButton(label, callback_data=callback_data))
+        if len(row) == 3:
+            kb.append(row)
+            row = []
+    if row:
         kb.append(row)
 
     kb.append([
