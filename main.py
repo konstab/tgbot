@@ -107,6 +107,7 @@ async def track_user_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 logging.basicConfig(level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     logger.exception("Exception while handling an update:", exc_info=context.error)
@@ -2525,6 +2526,15 @@ async def client_cancel_menu(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await safe_edit_text(q.message, "Эту запись уже нельзя изменить.")
         return
 
+    pending_cancel = context.user_data.get("client_cancel_pending")
+    if isinstance(pending_cancel, dict) and pending_cancel.get("booking_id") == booking_id:
+        context.user_data.pop("client_cancel_pending", None)
+        pending_reason = context.user_data.get("client_cancel_reason_text")
+        if isinstance(pending_reason, dict) and pending_reason.get("booking_id") == booking_id:
+            context.user_data.pop("client_cancel_reason_text", None)
+        for job in context.job_queue.get_jobs_by_name(f"client_cancel_timeout_{booking_id}"):
+            job.schedule_removal()
+
     text = (
         f"Запись #{booking_id}\n"
         f"{fmt_date(booking.get('date','-'))} {booking.get('time','-')}\n"
@@ -2793,6 +2803,17 @@ async def client_cancel_choose(update: Update, context: ContextTypes.DEFAULT_TYP
     remove_client_reminder_jobs(context.job_queue, booking_id)
 
     if action == "cancel":
+        context.user_data["client_cancel_pending"] = {"booking_id": booking_id}
+        job_name = f"client_cancel_timeout_{booking_id}"
+        for job in context.job_queue.get_jobs_by_name(job_name):
+            job.schedule_removal()
+        context.job_queue.run_once(
+            client_cancel_timeout,
+            when=120,
+            data={"booking_id": booking_id},
+            name=job_name,
+            user_id=q.from_user.id,
+        )
         kb = [
             [InlineKeyboardButton(CLIENT_CANCEL_REASONS["changed_mind"], callback_data=f"client_cancel_reason_{booking_id}_changed_mind")],
             [InlineKeyboardButton(CLIENT_CANCEL_REASONS["cant_time"], callback_data=f"client_cancel_reason_{booking_id}_cant_time")],
@@ -2800,7 +2821,11 @@ async def client_cancel_choose(update: Update, context: ContextTypes.DEFAULT_TYP
             [InlineKeyboardButton(CLIENT_CANCEL_REASONS["other"], callback_data=f"client_cancel_reason_{booking_id}_other")],
             [InlineKeyboardButton("⬅ Назад", callback_data=f"client_cancel_{booking_id}")],
         ]
-        await safe_edit_text(q.message, "Укажите причину отмены:", InlineKeyboardMarkup(kb))
+        await safe_edit_text(
+            q.message,
+            "Выберите причину отмены. Если не выберете её за 2 минуты, запись отменится автоматически.",
+            InlineKeyboardMarkup(kb),
+        )
         return
 
     context.user_data["client_resched"] = {"booking_id": booking_id, "offset": 0}
@@ -2831,17 +2856,31 @@ async def client_cancel_reason_pick(update: Update, context: ContextTypes.DEFAUL
         return
 
     if reason_code == "other":
-        context.user_data["client_cancel_reason_text"] = {"booking_id": booking_id}
-        await safe_edit_text(q.message, "Напишите причину отмены одним сообщением.")
+        await finalize_client_cancel(q.message, context, booking_id, "Другое (без уточнения)")
         return
 
     reason_text = CLIENT_CANCEL_REASONS.get(reason_code, "Причина не указана")
     await finalize_client_cancel(q.message, context, booking_id, reason_text)
 
 
-async def finalize_client_cancel(msg_or_message, context: ContextTypes.DEFAULT_TYPE, booking_id: int, reason_text: str):
+async def finalize_client_cancel(
+    msg_or_message,
+    context: ContextTypes.DEFAULT_TYPE,
+    booking_id: int,
+    reason_text: str,
+    automatic: bool = False,
+):
+    for key in ("client_cancel_pending", "client_cancel_reason_text"):
+        pending = context.user_data.get(key)
+        if isinstance(pending, dict) and pending.get("booking_id") == booking_id:
+            context.user_data.pop(key, None)
+    for job in context.job_queue.get_jobs_by_name(f"client_cancel_timeout_{booking_id}"):
+        job.schedule_removal()
+
     booking = get_booking(booking_id)
     if not booking:
+        if msg_or_message is None:
+            return
         if hasattr(msg_or_message, "edit_text"):
             await safe_edit_text(msg_or_message, "Запись не найдена.")
         else:
@@ -2849,6 +2888,8 @@ async def finalize_client_cancel(msg_or_message, context: ContextTypes.DEFAULT_T
         return
 
     if booking.get("status") not in ("PENDING", "CONFIRMED"):
+        if msg_or_message is None:
+            return
         if hasattr(msg_or_message, "edit_text"):
             await safe_edit_text(msg_or_message, "Эта запись уже обработана.")
         else:
@@ -2874,12 +2915,35 @@ async def finalize_client_cancel(msg_or_message, context: ContextTypes.DEFAULT_T
             ),
         )
     except Exception:
-        pass
+        logger.exception("Failed to notify master about client cancellation (booking_id=%s)", booking_id)
 
-    if hasattr(msg_or_message, "edit_text"):
-        await safe_edit_text(msg_or_message, "❌ Запись отменена. Спасибо! ✅")
+    client_message = (
+        "❌ Запись отменена автоматически: причина не указана в течение 2 минут."
+        if automatic
+        else "❌ Запись отменена. Спасибо! ✅"
+    )
+    if msg_or_message is None:
+        await context.bot.send_message(chat_id=booking["client_id"], text=client_message)
+    elif hasattr(msg_or_message, "edit_text"):
+        await safe_edit_text(msg_or_message, client_message)
     else:
-        await msg_or_message.reply_text("❌ Запись отменена. Спасибо! ✅")
+        await msg_or_message.reply_text(client_message)
+
+
+async def client_cancel_timeout(context: ContextTypes.DEFAULT_TYPE):
+    job = context.job
+    booking_id = job.data["booking_id"]
+    pending_cancel = context.user_data.get("client_cancel_pending")
+    if not isinstance(pending_cancel, dict) or pending_cancel.get("booking_id") != booking_id:
+        return
+
+    await finalize_client_cancel(
+        None,
+        context,
+        booking_id,
+        "не указана (клиент не выбрал причину в течение 2 минут)",
+        automatic=True,
+    )
 
 # -----------------------------------------------------------------------------
 # CLIENT: перенос
@@ -7185,7 +7249,6 @@ async def relay_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if len(reason) < 2:
             await update.message.reply_text("Причина слишком короткая. Напишите чуть подробнее.")
             return
-        context.user_data.pop("client_cancel_reason_text", None)
         await finalize_client_cancel(update.message, context, bid, reason)
         return
 
@@ -7479,7 +7542,7 @@ async def noop_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # -----------------------------------------------------------------------------
 def main():
     if not TOKEN or ":" not in TOKEN:
-        raise RuntimeError(f"Плохой TOKEN: {repr(TOKEN)}")
+        raise RuntimeError("Плохой TOKEN: проверьте настройки токена бота.")
 
     app = (
         Application.builder()
