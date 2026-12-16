@@ -135,6 +135,7 @@ def get_available_slots(
     service_id: int | list[int],
     ignore_min_advance: bool = False,
     ignore_booking_id: int | None = None,
+    duration_override: int | None = None,
 ) -> list[str]:
 
     # service_id может быть int или list[int]
@@ -146,7 +147,16 @@ def get_available_slots(
     for sid in service_ids:
         d = _get_service_duration(master_id, int(sid))
         if d is None:
-            return []
+            if duration_override is None:
+                return []
+            try:
+                fallback_duration = int(duration_override)
+            except (TypeError, ValueError):
+                return []
+            if fallback_duration <= 0:
+                return []
+            durations = [fallback_duration]
+            break
         durations.append(int(d))
 
     duration = sum(durations)

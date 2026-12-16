@@ -549,6 +549,7 @@ def scan_available_days(
     scan_cap: int = 365 * 2,
     ignore_min_advance: bool = False,
     ignore_booking_id: int | None = None,
+    duration_override: int | None = None,
 ):
     # ✅ нормализация svc_ids
     if svc_ids is None:
@@ -584,6 +585,7 @@ def scan_available_days(
                 master_id, d, svc_ids,
                 ignore_min_advance=ignore_min_advance,
                 ignore_booking_id=ignore_booking_id,
+                duration_override=duration_override,
             )
         except Exception:
             slots = []
@@ -596,6 +598,30 @@ def scan_available_days(
 
     end_offset = offset - 1
     return available, end_offset
+
+def _reschedule_duration_override(booking: dict) -> int | None:
+    svc_ids = booking.get("service_ids") or booking.get("service_id")
+    if isinstance(svc_ids, int):
+        svc_ids = [svc_ids]
+    elif not isinstance(svc_ids, list):
+        svc_ids = [svc_ids] if svc_ids is not None else []
+
+    try:
+        booking_service_ids = {int(sid) for sid in svc_ids}
+        current_service_ids = {
+            int(service["id"])
+            for service in list_services_for_master(booking["master_id"])
+        }
+    except (KeyError, TypeError, ValueError):
+        return None
+
+    if booking_service_ids - current_service_ids:
+        try:
+            duration = int(booking.get("service_duration") or 0)
+        except (TypeError, ValueError):
+            return None
+        return duration if duration > 0 else None
+    return None
 
 def get_next_days(n=100) -> list[str]:
     today = datetime.now().date()
@@ -5107,6 +5133,7 @@ async def reschedule_show_date(message, context: ContextTypes.DEFAULT_TYPE):
 
     offset = int(context.user_data.get("reschedule_offset", 0))
     svc_ids = booking.get("service_ids") or booking["service_id"]
+    duration_override = _reschedule_duration_override(booking)
 
     def _calc():
         return scan_available_days(
@@ -5116,6 +5143,7 @@ async def reschedule_show_date(message, context: ContextTypes.DEFAULT_TYPE):
             limit=DAYS_PER_PAGE,
             ignore_min_advance=True,
             ignore_booking_id=int(booking_id),  # ✅ исключаем саму запись
+            duration_override=duration_override,
         )
 
     available_days, end_offset = await asyncio.to_thread(_calc)
@@ -5192,6 +5220,7 @@ async def reschedule_choose_date(update: Update, context: ContextTypes.DEFAULT_T
         svc_ids,
         ignore_min_advance=True,
         ignore_booking_id=int(booking_id),  # ✅ ключевое
+        duration_override=_reschedule_duration_override(booking),
     )
 
     if not slots:
@@ -5258,6 +5287,7 @@ async def reschedule_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE)
         svc_ids,
         ignore_min_advance=True,
         ignore_booking_id=booking_id,
+        duration_override=_reschedule_duration_override(booking),
     )
 
     if new_time not in slots:
