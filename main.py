@@ -607,15 +607,20 @@ def _reschedule_duration_override(booking: dict) -> int | None:
         svc_ids = [svc_ids] if svc_ids is not None else []
 
     try:
+        master_id = booking["master_id"]
         booking_service_ids = {int(sid) for sid in svc_ids}
-        current_service_ids = {
-            int(service["id"])
-            for service in list_services_for_master(booking["master_id"])
+        unavailable_service_ids = {
+            sid
+            for sid in booking_service_ids
+            if (
+                (service := get_service_for_master(master_id, sid)) is None
+                or service.get("enabled") is False
+            )
         }
     except (KeyError, TypeError, ValueError):
         return None
 
-    if booking_service_ids - current_service_ids:
+    if unavailable_service_ids:
         try:
             duration = int(booking.get("service_duration") or 0)
         except (TypeError, ValueError):
@@ -3103,6 +3108,7 @@ async def client_resched_show_date(message, context: ContextTypes.DEFAULT_TYPE):
     year, month = _parse_ym(month_key)
     st["month"] = month_key
     today = datetime.now().date()
+    duration_override = _reschedule_duration_override(booking)
 
     def _calc():
         svc_ids = booking.get("service_ids") or booking["service_id"]
@@ -3117,6 +3123,7 @@ async def client_resched_show_date(message, context: ContextTypes.DEFAULT_TYPE):
                 date_str,
                 svc_ids,
                 ignore_booking_id=booking_id,
+                duration_override=duration_override,
             ):
                 available.add(day_num)
         return available
@@ -3222,6 +3229,7 @@ async def client_resched_choose_date(update: Update, context: ContextTypes.DEFAU
         date,
         svc_ids,
         ignore_booking_id=booking_id,  # ✅ ключевое
+        duration_override=_reschedule_duration_override(booking),
     )
 
     if not slots:
@@ -3345,6 +3353,7 @@ async def client_resched_choose_time(update: Update, context: ContextTypes.DEFAU
         new_date,
         svc_ids,
         ignore_booking_id=booking_id,
+        duration_override=_reschedule_duration_override(old),
     )
 
     if new_time not in slots:
